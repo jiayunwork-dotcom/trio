@@ -25,6 +25,7 @@ from ._core import (
 )
 from ._sync import CapacityLimiter, Event
 from ._util import coroutine_or_error
+from ._work_budget import WorkBudget
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
@@ -260,6 +261,7 @@ async def to_thread_run_sync(
     thread_name: str | None = None,
     abandon_on_cancel: bool = False,
     limiter: CapacityLimiter | None = None,
+    work_budget: WorkBudget | None = None,
 ) -> RetT:
     """Convert a blocking operation into an async operation using a thread.
 
@@ -299,6 +301,15 @@ async def to_thread_run_sync(
 
           If None (the default), uses the default `~trio.CapacityLimiter`, as
           returned by :func:`current_default_thread_limiter`.
+
+      work_budget (None or `~trio.WorkBudget`):
+          A `~trio.WorkBudget` shared with other calls to
+          :func:`~trio.to_thread.run_sync` and :func:`trio.run_process`.
+          A slot is borrowed from the budget before the worker thread starts
+          and is only returned after ``sync_fn`` has finished, even if this
+          call is cancelled (see the discussion of ``abandon_on_cancel``
+          below). This limit is independent of, and applied in addition to,
+          the ``limiter``. If None (the default), no work budget is used.
 
     **Cancellation handling**: Cancellation is a tricky issue here, because
     neither Python nor the operating systems it runs on provide any general
@@ -341,6 +352,8 @@ async def to_thread_run_sync(
       Whatever ``sync_fn(*args)`` returns.
 
     Raises:
+      TypeError: if ``work_budget`` is given and is not a
+          `~trio.WorkBudget`.
       Exception: Whatever ``sync_fn(*args)`` raises.
 
     """
@@ -348,6 +361,11 @@ async def to_thread_run_sync(
     # raise early if abandon_on_cancel.__bool__ raises
     # and give a new name to ensure mypy knows it's never None
     abandon_bool = bool(abandon_on_cancel)
+    if work_budget is not None and not isinstance(work_budget, WorkBudget):
+        raise TypeError(
+            "work_budget must be a trio.WorkBudget or None, "
+            f"not {type(work_budget).__name__}",
+        )
     if limiter is None:
         limiter = current_default_thread_limiter()
 
@@ -401,6 +419,13 @@ async def to_thread_run_sync(
 
             return ret
         finally:
+            # The budget slot is held until the thread function itself has
+            # returned or raised -- not merely until its result has been
+            # consumed. This is a plain thread-safe method, so it also works
+            # when the originating trio.run() has already finished (e.g. an
+            # abandoned thread) and lets waiters in other runs proceed.
+            if work_budget is not None:
+                work_budget.release()
             del PARENT_TASK_DATA.token
             del PARENT_TASK_DATA.abandon_on_cancel
             del PARENT_TASK_DATA.cancel_register
@@ -421,10 +446,22 @@ async def to_thread_run_sync(
             current_trio_token.run_sync_soon(report_back_in_trio_thread_fn, result)
 
     await limiter.acquire_on_behalf_of(placeholder)
+    if work_budget is not None:
+        try:
+            # Block until a budget slot is available. If cancelled here, no
+            # slot is taken (the abort removes us from the waiter list), so
+            # only the limiter token needs to be returned.
+            await work_budget.acquire()
+        except BaseException:
+            limiter.release_on_behalf_of(placeholder)
+            raise
     with _track_active_thread():
         try:
             start_thread_soon(worker_fn, deliver_worker_fn_result, thread_name)
         except:
+            if work_budget is not None:
+                # worker_fn never ran, so give the budget slot back ourselves
+                work_budget.release()
             limiter.release_on_behalf_of(placeholder)
             raise
 

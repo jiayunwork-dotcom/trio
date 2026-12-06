@@ -1,0 +1,6 @@
+Added `trio.WorkBudget`, a thread-safe budget that can be shared between
+`trio.to_thread.run_sync` and `trio.run_process` (and between multiple
+concurrent `trio.run` calls, even in different threads) to cap how much work
+is delegated to worker threads and child processes at once. Pass
+``work_budget=trio.WorkBudget(limit)`` to either function; ``limit`` must be a
+positive integer and other types raise `TypeError` or `ValueError`.

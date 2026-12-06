@@ -105,6 +105,7 @@ from ._timeouts import (
     sleep_until as sleep_until,
 )
 from ._version import __version__ as __version__
+from ._work_budget import WorkBudget as WorkBudget
 
 # Not imported by default, but mentioned here so static analysis tools like
 # pylint will know that it exists.

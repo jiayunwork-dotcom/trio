@@ -4,10 +4,19 @@ import trio
 
 
 async def test() -> None:
+    budget = trio.WorkBudget(4)
     # this could test more by using platform checks, but currently this
     # is just regression tests + sanity checks.
     await trio.run_process("python", executable="ls")
     await trio.lowlevel.open_process("python", executable="ls")
+
+    await trio.run_process("python", work_budget=budget)
+    await trio.run_process("python", work_budget=None)
+    await trio.lowlevel.open_process("python", work_budget=budget)
+    await trio.lowlevel.open_process("python", work_budget=None)
+
+    await trio.to_thread.run_sync(int, "1", work_budget=budget)
+    await trio.to_thread.run_sync(int, "1", work_budget=None)
 
     # note: there's no error code on the type ignore as it varies
     # between platforms.

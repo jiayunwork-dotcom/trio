@@ -1551,6 +1551,9 @@ don't have any special access to Trio's internals.)
 .. autoclass:: CapacityLimiter
    :members:
 
+.. autoclass:: WorkBudget
+   :members:
+
 .. autoclass:: Semaphore
    :members:
 
@@ -1913,6 +1916,28 @@ threads at a time:
    async def run_sync_in_thread_for_user(user_id, sync_fn, *args):
        combined_limiter = get_user_limiter(user_id)
        return await trio.to_thread.run_sync(sync_fn, *args, limiter=combined_limiter)
+
+
+Sometimes you want one limit to cover work that spans more than a single
+:func:`trio.run` call, or more than just worker threads – for example, a
+service that offloads work both to threads (via
+:func:`trio.to_thread.run_sync`) and to child processes (via
+:func:`trio.run_process`), possibly from several :func:`trio.run` calls
+running in different threads of the same process. For that, use
+:class:`WorkBudget`::
+
+   budget = trio.WorkBudget(16)
+
+   await trio.to_thread.run_sync(blocking_fn, work_budget=budget)
+   await trio.run_process(["expensive-command"], work_budget=budget)
+
+A :class:`WorkBudget` is thread-safe and not tied to any one event loop, so
+the same object can be shared across concurrent :func:`trio.run` calls.
+Each call borrows one slot before its work starts (and waits asynchronously
+if none is free) and returns it only once the work has fully finished – so
+an abandoned thread or a still-running child process keeps holding its slot.
+The ``limiter`` of :func:`trio.to_thread.run_sync` continues to apply
+independently; the two limits stack.
 
 
 .. module:: trio.to_thread

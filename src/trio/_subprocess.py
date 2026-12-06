@@ -28,6 +28,7 @@ from ._subprocess_platform import (
 )
 from ._sync import Lock
 from ._util import NoPublicConstructor, final
+from ._work_budget import WorkBudget
 
 if TYPE_CHECKING:
     import signal
@@ -309,6 +310,7 @@ async def _open_process(
     stdin: int | HasFileno | None = None,
     stdout: int | HasFileno | None = None,
     stderr: int | HasFileno | None = None,
+    work_budget: WorkBudget | None = None,
     **options: object,
 ) -> Process:
     r"""Execute a child program in a new process.
@@ -353,6 +355,15 @@ async def _open_process(
           attached to whatever the ``stdout`` option says to attach it to.
       **options: Other :ref:`general subprocess options <subprocess-options>`
           are also accepted.
+
+      work_budget (None or `~trio.WorkBudget`): A `~trio.WorkBudget` shared
+          with other calls to :func:`trio.open_process`,
+          :func:`trio.run_process` and :func:`trio.to_thread.run_sync`. The
+          worker thread that actually spawns the child borrows a slot for the
+          duration of the :class:`~subprocess.Popen` call, then returns it as
+          soon as the child exists. If you want the slot to stay borrowed for
+          the child's whole lifetime, use :func:`trio.run_process` instead.
+          If None (the default), no work budget is used.
 
     Returns:
       A new `trio.Process` object.
@@ -423,6 +434,7 @@ async def _open_process(
                 stderr=stderr,
                 **options,
             ),
+            work_budget=work_budget,
         )
         # We did not fail, so dismiss the stack for the trio ends
         cleanup_on_fail.pop_all()
@@ -472,6 +484,7 @@ async def _run_process(
     check: bool = True,
     deliver_cancel: Callable[[Process], Awaitable[object]] | None = None,
     task_status: TaskStatus[Process] = trio.TASK_STATUS_IGNORED,
+    work_budget: WorkBudget | None = None,
     **options: object,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``command`` in a subprocess and wait for it to complete.
@@ -633,6 +646,15 @@ async def _run_process(
           In any case, `run_process` will always wait for the child process to
           exit before raising `Cancelled`.
 
+      work_budget (None or `~trio.WorkBudget`): A `~trio.WorkBudget` shared
+          with other calls to :func:`trio.run_process` and
+          :func:`trio.to_thread.run_sync`. A slot is borrowed before any work
+          starts and only returned once the child process has been reaped and
+          all output collection or cancellation cleanup has finished. In
+          particular, the slot stays borrowed while the `Process` returned by
+          `Nursery.start` is still running. If None (the default), no work
+          budget is used.
+
       **options: :func:`run_process` also accepts any :ref:`general subprocess
           options <subprocess-options>` and passes them on to the
           :class:`~trio.Process` constructor. This includes the
@@ -650,6 +672,8 @@ async def _run_process(
     Raises:
       UnicodeError: if ``stdin`` is specified as a Unicode string, rather
           than bytes
+      TypeError: if ``work_budget`` is given and is not a
+          `~trio.WorkBudget`.
       ValueError: if multiple redirections are specified for the same
           stream, e.g., both ``capture_stdout=True`` and
           ``stdout=subprocess.DEVNULL``
@@ -672,6 +696,11 @@ async def _run_process(
 
     if isinstance(stdin, str):
         raise UnicodeError("process stdin must be bytes, not str")
+    if work_budget is not None and not isinstance(work_budget, WorkBudget):
+        raise TypeError(
+            "work_budget must be a trio.WorkBudget or None, "
+            f"not {type(work_budget).__name__}",
+        )
     if task_status is trio.TASK_STATUS_IGNORED:
         if stdin is subprocess.PIPE:
             raise ValueError(
@@ -737,37 +766,54 @@ async def _run_process(
     # Opening the process does not need to be inside the nursery, so we put it outside
     # so any exceptions get directly seen by users.
     # options needs a complex TypedDict. The overload error only occurs on Unix.
-    proc = await open_process(command, **options)  # type: ignore[arg-type, call-overload, unused-ignore]
-    async with trio.open_nursery() as nursery:
-        try:
-            if input_ is not None:
-                assert proc.stdin is not None
-                nursery.start_soon(feed_input, proc.stdin)
-                proc.stdin = None
-                proc.stdio = None
-            if capture_stdout:
-                assert proc.stdout is not None
-                nursery.start_soon(read_output, proc.stdout, stdout_chunks)
-                proc.stdout = None
-                proc.stdio = None
-            if capture_stderr:
-                assert proc.stderr is not None
-                nursery.start_soon(read_output, proc.stderr, stderr_chunks)
-                proc.stderr = None
-            task_status.started(proc)
-            await proc.wait()
-        except BaseException:
-            with trio.CancelScope(shield=True):
-                killer_cscope = trio.CancelScope(shield=True)
-
-                async def killer() -> None:
-                    with killer_cscope:
-                        await deliver_cancel(proc)
-
-                nursery.start_soon(killer)
+    if work_budget is not None:
+        # One slot covers the whole subprocess, including the worker thread
+        # used to spawn it (open_process is called without a budget below).
+        await work_budget.acquire()
+    try:
+        # Pass no budget through to open_process: this call already holds the
+        # single slot for the whole subprocess, so the worker thread that
+        # spawns it must not try to borrow a second one (a one-slot budget
+        # would otherwise deadlock here).
+        proc = await open_process(  # type: ignore[arg-type, call-overload, unused-ignore]
+            command,
+            **options,
+        )
+        async with trio.open_nursery() as nursery:
+            try:
+                if input_ is not None:
+                    assert proc.stdin is not None
+                    nursery.start_soon(feed_input, proc.stdin)
+                    proc.stdin = None
+                    proc.stdio = None
+                if capture_stdout:
+                    assert proc.stdout is not None
+                    nursery.start_soon(read_output, proc.stdout, stdout_chunks)
+                    proc.stdout = None
+                    proc.stdio = None
+                if capture_stderr:
+                    assert proc.stderr is not None
+                    nursery.start_soon(read_output, proc.stderr, stderr_chunks)
+                    proc.stderr = None
+                task_status.started(proc)
                 await proc.wait()
-                killer_cscope.cancel()
-                raise
+            except BaseException:
+                with trio.CancelScope(shield=True):
+                    killer_cscope = trio.CancelScope(shield=True)
+
+                    async def killer() -> None:
+                        with killer_cscope:
+                            await deliver_cancel(proc)
+
+                    nursery.start_soon(killer)
+                    await proc.wait()
+                    killer_cscope.cancel()
+                    raise
+        # The child has been reaped and the nursery's output collection /
+        # cancellation cleanup has all finished: only now return the slot.
+    finally:
+        if work_budget is not None:
+            work_budget.release()
 
     stdout = b"".join(stdout_chunks) if capture_stdout else None
     stderr = b"".join(stderr_chunks) if capture_stderr else None
@@ -826,6 +872,7 @@ if TYPE_CHECKING:
             command: StrOrBytesPath | Sequence[StrOrBytesPath],
             *,
             stdin: int | HasFileno | None = None,
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[WindowsProcessArgs],
         ) -> trio.Process:
             r"""Execute a child program in a new process.
@@ -889,6 +936,7 @@ if TYPE_CHECKING:
             capture_stderr: bool = False,
             check: bool = True,
             deliver_cancel: Callable[[Process], Awaitable[object]] | None = None,
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[WindowsProcessArgs],
         ) -> subprocess.CompletedProcess[bytes]:
             """Run ``command`` in a subprocess and wait for it to complete.
@@ -1148,6 +1196,7 @@ if TYPE_CHECKING:
             *,
             stdin: int | HasFileno | None = None,
             shell: Literal[True],
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[UnixProcessArgs],
         ) -> trio.Process: ...
 
@@ -1157,6 +1206,7 @@ if TYPE_CHECKING:
             *,
             stdin: int | HasFileno | None = None,
             shell: bool = False,
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[UnixProcessArgs],
         ) -> trio.Process: ...
 
@@ -1166,6 +1216,7 @@ if TYPE_CHECKING:
             *,
             stdin: bytes | bytearray | memoryview | int | HasFileno | None = None,
             shell: Literal[True],
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[UnixRunProcessArgs],
         ) -> subprocess.CompletedProcess[bytes]: ...
 
@@ -1175,6 +1226,7 @@ if TYPE_CHECKING:
             *,
             stdin: bytes | bytearray | memoryview | int | HasFileno | None = None,
             shell: bool = False,
+            work_budget: WorkBudget | None = None,
             **kwargs: Unpack[UnixRunProcessArgs],
         ) -> subprocess.CompletedProcess[bytes]: ...
 
