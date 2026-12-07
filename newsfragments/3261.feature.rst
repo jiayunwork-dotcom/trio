@@ -1,0 +1,17 @@
+Added :class:`trio.TLSPeerRevocations`, a shared, synchronous revocation
+list for TLS peer (client) certificates. Pass ``peer_revocations=policy``
+to :class:`trio.SSLListener` or :func:`trio.serve_ssl_over_tcp`; the
+context must use ``ssl.CERT_REQUIRED`` and a policy of the wrong type
+(or a context without ``CERT_REQUIRED``) raises ``ValueError``.
+
+``policy.revoke(digest)`` disables a certificate and immediately tears
+down its established streams — pending and future
+:meth:`~trio.SSLStream.do_handshake`, :meth:`~trio.SSLStream.receive_some`
+and :meth:`~trio.SSLStream.send_all` calls raise
+:class:`trio.ClosedResourceError`, and handlers started by
+:func:`trio.serve_ssl_over_tcp` for that certificate are cancelled —
+while ``policy.restore(digest)`` allows new sessions again. ``digest``
+is the 32-byte SHA-256 digest of the client leaf certificate's DER
+encoding; both methods are synchronous, idempotent and return ``None``.
+When a policy is attached, :meth:`trio.SSLStream.unwrap` raises
+``ValueError``.

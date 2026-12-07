@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import operator as _operator
 import ssl as _stdlib_ssl
+import weakref
 from enum import Enum as _Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Final as TFinal, Generic, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Final as TFinal,
+    Generic,
+    Protocol,
+    TypeVar,
+)
 
 import trio
 
@@ -14,7 +24,7 @@ from ._util import ConflictDetector, final
 from .abc import Listener, Stream
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from typing_extensions import TypeVarTuple, Unpack
 
@@ -256,6 +266,190 @@ _State = _Enum("_State", ["OK", "BROKEN", "CLOSED"])
 T_Stream = TypeVar("T_Stream", bound=Stream)
 
 
+class _PeerRevocationTarget(Protocol):
+    """The subset of :class:`SSLStream` that a :class:`TLSPeerRevocations`
+    policy needs to tear down a live connection."""
+
+    def _peer_revocation_revoked(self) -> None:
+        """Synchronously mark this stream revoked and tear down its I/O."""
+        ...
+
+
+def _validate_peer_revocations(
+    peer_revocations: TLSPeerRevocations | None,
+    ssl_context: _stdlib_ssl.SSLContext,
+) -> None:
+    # A policy is opt-in: None (the default) preserves the historical
+    # behavior, including contexts that don't require client certificates.
+    if peer_revocations is None:
+        return
+    if not isinstance(peer_revocations, TLSPeerRevocations):
+        raise ValueError(
+            "peer_revocations must be a trio.TLSPeerRevocations instance or "
+            f"None, got {type(peer_revocations).__name__!r}"
+        )
+    if not isinstance(ssl_context, _stdlib_ssl.SSLContext):
+        raise ValueError(
+            "an ssl.SSLContext is required when peer_revocations is provided"
+        )
+    if ssl_context.verify_mode != _stdlib_ssl.CERT_REQUIRED:
+        raise ValueError(
+            "the ssl.SSLContext passed together with peer_revocations must "
+            "have verify_mode=ssl.CERT_REQUIRED, so that client certificates "
+            "are requested and cryptographically verified before the "
+            "revocation list is consulted"
+        )
+
+
+@final
+class TLSPeerRevocations:
+    """A shared, synchronous list of revoked TLS peer certificates.
+
+    Pass an instance as ``peer_revocations=`` to :class:`SSLListener` (or to
+    :func:`trio.serve_ssl_over_tcp` /
+    :func:`trio.open_ssl_over_tcp_listeners`); the same instance may be shared
+    by any number of listeners and services running in the same
+    :func:`trio.run` call.
+
+    The identity of a client certificate is its *digest*: the SHA-256 hash of
+    the DER-encoded leaf certificate exactly as presented by the peer (the
+    same bytes returned by ``SSLObject.getpeercert(binary_form=True)``).
+    Digests are always 32-byte ``bytes`` objects.
+
+    After a stream completes the TLS handshake (which, with a
+    ``CERT_REQUIRED`` context, already verifies the client certificate chain),
+    its digest is checked against the current list. A digest on the list is
+    rejected before any application data is delivered. Calling
+    :meth:`revoke` for a digest that already has established streams
+    immediately tears all of them down: pending and future
+    :meth:`~SSLStream.do_handshake`, :meth:`~SSLStream.receive_some` and
+    :meth:`~SSLStream.send_all` calls raise
+    :exc:`trio.ClosedResourceError`, and handler tasks started by
+    :func:`trio.serve_ssl_over_tcp` for that certificate are cancelled (even
+    if they are parked in :func:`trio.sleep_forever`).
+
+    :meth:`restore` removes a digest from the list; it only affects new
+    handshakes – streams that were already rejected or revoked can never be
+    revived.
+
+    ``revoke`` and ``restore`` are synchronous, idempotent and return
+    ``None``, so they may be called from any task (or from synchronous code)
+    while the server is running.
+
+    """
+
+    def __init__(self) -> None:
+        """Create an empty revocation list with no revoked digests."""
+        # Digests currently on the revocation list.
+        self._revoked_digests: set[bytes] = set()
+        # Live, already-approved SSLStreams keyed by their leaf digest.
+        # WeakSet keeps a dropped stream from being retained by the policy.
+        self._streams_by_digest: dict[bytes, weakref.WeakSet[_PeerRevocationTarget]] = (
+            {}
+        )
+        # Cancel scopes wrapping the per-connection handler tasks started by
+        # serve_ssl_over_tcp, keyed by their certificate digest.
+        self._handler_scopes_by_digest: dict[bytes, set[trio.CancelScope]] = {}
+
+    @staticmethod
+    def _validate_digest(digest: object) -> bytes:
+        if not isinstance(digest, bytes) or len(digest) != 32:
+            raise ValueError(
+                "revocation digest must be a 32-byte bytes object equal to "
+                "SHA-256 of the client leaf certificate's DER encoding"
+            )
+        return digest
+
+    def revoke(self, digest: bytes) -> None:
+        """Add ``digest`` to the revocation list and cut its live sessions.
+
+        Disabling a certificate is immediate and irreversible for existing
+        streams: all streams whose client leaf certificate has this digest
+        are closed, and their in-flight operations fail with
+        :exc:`trio.ClosedResourceError`. Handler tasks associated with those
+        streams are cancelled. Connections belonging to other certificates
+        and the listening sockets keep working.
+
+        Calling this repeatedly with the same digest has no additional
+        effect. Returns ``None``.
+
+        Raises:
+          ValueError: if ``digest`` is not a 32-byte :class:`bytes`.
+
+        """
+        digest = self._validate_digest(digest)
+        self._revoked_digests.add(digest)
+        # Tear down established streams first. This synchronously marks them
+        # closed and wakes any blocked I/O with ClosedResourceError, even if
+        # the peer never sends anything.
+        for stream in tuple(self._streams_by_digest.get(digest, ())):
+            stream._peer_revocation_revoked()
+        # Then cancel handler tasks that may not be touching the stream (e.g.
+        # a handler waiting in trio.sleep_forever()).
+        for scope in tuple(self._handler_scopes_by_digest.get(digest, ())):
+            scope.cancel()
+
+    def restore(self, digest: bytes) -> None:
+        """Remove ``digest`` from the revocation list.
+
+        New TLS sessions presenting the certificate will again be approved.
+        Streams that were rejected at handshake time or revoked by an earlier
+        :meth:`revoke` call are not affected and remain unusable.
+
+        Calling this repeatedly with the same digest has no additional
+        effect. Returns ``None``.
+
+        Raises:
+          ValueError: if ``digest`` is not a 32-byte :class:`bytes`.
+
+        """
+        digest = self._validate_digest(digest)
+        self._revoked_digests.discard(digest)
+
+    def _is_revoked(self, digest: bytes) -> bool:
+        return digest in self._revoked_digests
+
+    def _register_stream(
+        self,
+        digest: bytes,
+        stream: _PeerRevocationTarget,
+    ) -> None:
+        self._streams_by_digest.setdefault(digest, weakref.WeakSet()).add(stream)
+
+    def _unregister_stream(
+        self,
+        digest: bytes,
+        stream: _PeerRevocationTarget,
+    ) -> None:
+        streams = self._streams_by_digest.get(digest)
+        if streams is not None:
+            streams.discard(stream)
+            if not streams:
+                del self._streams_by_digest[digest]
+
+    def _register_handler_scope(
+        self,
+        digest: bytes,
+        scope: trio.CancelScope,
+    ) -> None:
+        self._handler_scopes_by_digest.setdefault(digest, set()).add(scope)
+
+    def _unregister_handler_scope(
+        self,
+        digest: bytes,
+        scope: trio.CancelScope,
+    ) -> None:
+        scopes = self._handler_scopes_by_digest.get(digest)
+        if scopes is not None:
+            scopes.discard(scope)
+            if not scopes:
+                del self._handler_scopes_by_digest[digest]
+
+
+# this is necessary for Sphinx, see also `_abc.py`
+TLSPeerRevocations.__module__ = TLSPeerRevocations.__module__.replace("._ssl", "")
+
+
 @final
 class SSLStream(Stream, Generic[T_Stream]):
     r"""Encrypted communication using SSL/TLS.
@@ -361,10 +555,21 @@ class SSLStream(Stream, Generic[T_Stream]):
         server_hostname: str | bytes | None = None,
         server_side: bool = False,
         https_compatible: bool = False,
+        peer_revocations: TLSPeerRevocations | None = None,
     ) -> None:
+        _validate_peer_revocations(peer_revocations, ssl_context)
         self.transport_stream: T_Stream = transport_stream
         self._state = _State.OK
         self._https_compatible = https_compatible
+        self._peer_revocations = peer_revocations
+        # SHA-256 of the leaf certificate DER, once the handshake is done.
+        self._peer_digest: bytes | None = None
+        # Set as soon as the policy rejects/revokes this stream; never reset,
+        # so a restored digest cannot revive the stream.
+        self._peer_revoked = False
+        # Cancel scopes of in-flight public method calls, used to interrupt
+        # them synchronously when the policy revokes this certificate.
+        self._revocation_call_scopes: set[trio.CancelScope] = set()
         self._outgoing = _stdlib_ssl.MemoryBIO()
         self._delayed_outgoing: bytes | None = None
         self._incoming = _stdlib_ssl.MemoryBIO()
@@ -454,6 +659,94 @@ class SSLStream(Stream, Generic[T_Stream]):
         else:  # pragma: no cover
             raise AssertionError()
 
+    @contextlib.asynccontextmanager
+    async def _revocation_guard(self) -> AsyncIterator[None]:
+        """Run a public stream operation inside a revocation-aware scope.
+
+        When no policy is attached this is a no-op. Otherwise each call gets
+        its own cancel scope registered in ``self._revocation_call_scopes``;
+        ``_mark_peer_revoked`` cancels all of them. A cancellation caused by
+        revocation is absorbed by the scope and turned into
+        :exc:`trio.ClosedResourceError`; cancellations from outer scopes (e.g.
+        a caller's timeout) are left to propagate normally.
+        """
+        policy = self._peer_revocations
+        if policy is None:
+            yield
+            return
+        call_scope = trio.CancelScope()
+        self._revocation_call_scopes.add(call_scope)
+        try:
+            with call_scope:
+                yield
+        finally:
+            self._revocation_call_scopes.discard(call_scope)
+        if self._peer_revoked:
+            raise trio.ClosedResourceError(
+                "this SSLStream was closed because its peer certificate was revoked"
+            )
+
+    def _unregister_peer_revocation(self) -> None:
+        policy = self._peer_revocations
+        digest = self._peer_digest
+        if policy is not None and digest is not None:
+            policy._unregister_stream(digest, self)
+
+    def _approve_peer_certificate(self, policy: TLSPeerRevocations) -> None:
+        """Check the just-handshaked peer certificate against the policy.
+
+        Runs synchronously immediately after TLS verification succeeds, so
+        the decision uses the revocation list as it exists at that instant.
+        """
+        der = self._ssl_object.getpeercert(binary_form=True)
+        if not der:
+            # A CERT_REQUIRED context makes a missing client certificate a
+            # handshake failure, so this is defensive; never deliver data to
+            # an unidentified peer.
+            self._mark_peer_revoked()
+            raise trio.ClosedResourceError(
+                "peer certificate is unavailable for the revocation check"
+            )
+        digest = hashlib.sha256(der).digest()
+        self._peer_digest = digest
+        if policy._is_revoked(digest):
+            self._mark_peer_revoked()
+            raise trio.ClosedResourceError(
+                "peer certificate is on the TLSPeerRevocations list"
+            )
+        policy._register_stream(digest, self)
+
+    def _peer_revocation_revoked(self) -> None:
+        # Called synchronously by TLSPeerRevocations.revoke() for every live
+        # stream registered under the revoked digest.
+        if self._state is _State.CLOSED:
+            return
+        self._mark_peer_revoked()
+
+    def _mark_peer_revoked(self) -> None:
+        # Idempotent: once revoked/rejected the stream is permanently dead.
+        self._peer_revoked = True
+        self._state = _State.CLOSED
+
+        # Tear down the underlying transport synchronously. For Trio
+        # SocketStream this goes through SocketType.close ->
+        # notify_closing, which wakes tasks blocked in transport
+        # receive/send with ClosedResourceError regardless of whether the
+        # peer is sending anything.
+        transport = self.transport_stream
+        socket = getattr(transport, "socket", None)
+        close_socket = getattr(socket, "close", None)
+        if callable(close_socket):
+            with contextlib.suppress(Exception):
+                close_socket()
+
+        # Interrupt any in-flight public method calls that the transport
+        # close did not wake (non-socket transports, or calls parked in
+        # handshake bookkeeping). The guard converts the resulting
+        # cancellation into ClosedResourceError.
+        for call_scope in list(self._revocation_call_scopes):
+            call_scope.cancel()
+
     # This is probably the single trickiest function in Trio. It has lots of
     # comments, though, just make sure to think carefully if you ever have to
     # touch it. The big comment at the top of this file will help explain
@@ -469,6 +762,11 @@ class SSLStream(Stream, Generic[T_Stream]):
         yielded = False
         finished = False
         while not finished:
+            # A revocation (or explicit close) can happen while we were
+            # suspended in a previous iteration's transport I/O; make sure we
+            # never touch the SSLObject or transport again after the stream
+            # has been torn down.
+            self._check_status()
             # WARNING: this code needs to be very careful with when it
             # calls 'await'! There might be multiple tasks calling this
             # function at the same time trying to do different operations,
@@ -500,7 +798,8 @@ class SSLStream(Stream, Generic[T_Stream]):
             except _stdlib_ssl.SSLWantReadError:
                 want_read = True
             except (_stdlib_ssl.SSLError, _stdlib_ssl.CertificateError) as exc:
-                self._state = _State.BROKEN
+                if self._state is _State.OK:
+                    self._state = _State.BROKEN
                 raise trio.BrokenResourceError from exc
             else:
                 finished = True
@@ -605,8 +904,11 @@ class SSLStream(Stream, Generic[T_Stream]):
                         await self.transport_stream.send_all(to_send)
                     except:
                         # Some unknown amount of our data got sent, and we
-                        # don't know how much. This stream is doomed.
-                        self._state = _State.BROKEN
+                        # don't know how much. This stream is doomed. But if
+                        # it was already closed by a revocation, keep that
+                        # state so callers see ClosedResourceError.
+                        if self._state is _State.OK:
+                            self._state = _State.BROKEN
                         raise
             elif want_read:
                 # It's possible that someone else is already blocked in
@@ -640,9 +942,16 @@ class SSLStream(Stream, Generic[T_Stream]):
     async def _do_handshake(self) -> None:
         try:
             await self._retry(self._ssl_object.do_handshake, is_handshake=True)
-        except:
-            self._state = _State.BROKEN
+        except BaseException:
+            if self._state is _State.OK:
+                self._state = _State.BROKEN
             raise
+        policy = self._peer_revocations
+        if policy is not None:
+            # TLS verification (including the CERT_REQUIRED client-cert
+            # check) has just succeeded; now apply the revocation list as it
+            # exists at this instant.
+            self._approve_peer_certificate(policy)
 
     async def do_handshake(self) -> None:
         """Ensure that the initial handshake has completed.
@@ -662,6 +971,13 @@ class SSLStream(Stream, Generic[T_Stream]):
         If the initial handshake has already completed, this returns
         immediately without doing anything (except executing a checkpoint).
 
+        When this stream was created with a :class:`TLSPeerRevocations`
+        policy and the peer's certificate is revoked at the time the
+        handshake completes, this raises :exc:`trio.ClosedResourceError` and
+        the stream is permanently closed. A later revocation of the
+        certificate likewise makes any in-flight or subsequent call fail with
+        :exc:`trio.ClosedResourceError`.
+
         .. warning:: If this method is cancelled, then it may leave the
            :class:`SSLStream` in an unusable state. If this happens then any
            future attempt to use the object will raise
@@ -669,7 +985,8 @@ class SSLStream(Stream, Generic[T_Stream]):
 
         """
         self._check_status()
-        await self._handshook.ensure(checkpoint=True)
+        async with self._revocation_guard():
+            await self._handshook.ensure(checkpoint=True)
 
     # Most things work if we don't explicitly force do_handshake to be called
     # before calling receive_some or send_all, because openssl will
@@ -694,45 +1011,48 @@ class SSLStream(Stream, Generic[T_Stream]):
         """
         with self._outer_recv_conflict_detector:
             self._check_status()
-            try:
-                await self._handshook.ensure(checkpoint=False)
-            except trio.BrokenResourceError as exc:
-                # For some reason, EOF before handshake sometimes raises
-                # SSLSyscallError instead of SSLEOFError (e.g. on my linux
-                # laptop, but not on appveyor). Thanks openssl.
-                if self._https_compatible and (
-                    isinstance(exc.__cause__, _stdlib_ssl.SSLSyscallError)
-                    or _is_eof(exc.__cause__)
-                ):
-                    await trio.lowlevel.checkpoint()
-                    return b""
+            async with self._revocation_guard():
+                try:
+                    await self._handshook.ensure(checkpoint=False)
+                except trio.BrokenResourceError as exc:
+                    # For some reason, EOF before handshake sometimes raises
+                    # SSLSyscallError instead of SSLEOFError (e.g. on my linux
+                    # laptop, but not on appveyor). Thanks openssl.
+                    if self._https_compatible and (
+                        isinstance(exc.__cause__, _stdlib_ssl.SSLSyscallError)
+                        or _is_eof(exc.__cause__)
+                    ):
+                        await trio.lowlevel.checkpoint()
+                        return b""
+                    else:
+                        raise
+                if max_bytes is None:
+                    # If we somehow have more data already in our pending buffer
+                    # than the estimate receive size, bump up our size a bit for
+                    # this read only.
+                    max_bytes = max(
+                        self._estimated_receive_size, self._incoming.pending
+                    )
                 else:
-                    raise
-            if max_bytes is None:
-                # If we somehow have more data already in our pending buffer
-                # than the estimate receive size, bump up our size a bit for
-                # this read only.
-                max_bytes = max(self._estimated_receive_size, self._incoming.pending)
-            else:
-                max_bytes = _operator.index(max_bytes)
-                if max_bytes < 1:
-                    raise ValueError("max_bytes must be >= 1")
-            try:
-                received = await self._retry(self._ssl_object.read, max_bytes)
-                assert received is not None
-                return received
-            except trio.BrokenResourceError as exc:
-                # This isn't quite equivalent to just returning b"" in the
-                # first place, because we still end up with self._state set to
-                # BROKEN. But that's actually fine, because after getting an
-                # EOF on TLS then the only thing you can do is close the
-                # stream, and closing doesn't care about the state.
+                    max_bytes = _operator.index(max_bytes)
+                    if max_bytes < 1:
+                        raise ValueError("max_bytes must be >= 1")
+                try:
+                    received = await self._retry(self._ssl_object.read, max_bytes)
+                    assert received is not None
+                    return received
+                except trio.BrokenResourceError as exc:
+                    # This isn't quite equivalent to just returning b"" in the
+                    # first place, because we still end up with self._state set to
+                    # BROKEN. But that's actually fine, because after getting an
+                    # EOF on TLS then the only thing you can do is close the
+                    # stream, and closing doesn't care about the state.
 
-                if self._https_compatible and _is_eof(exc.__cause__):
-                    await trio.lowlevel.checkpoint()
-                    return b""
-                else:
-                    raise
+                    if self._https_compatible and _is_eof(exc.__cause__):
+                        await trio.lowlevel.checkpoint()
+                        return b""
+                    else:
+                        raise
 
     async def send_all(self, data: bytes | bytearray | memoryview) -> None:
         """Encrypt some data and then send it on the underlying transport.
@@ -747,13 +1067,14 @@ class SSLStream(Stream, Generic[T_Stream]):
         """
         with self._outer_send_conflict_detector:
             self._check_status()
-            await self._handshook.ensure(checkpoint=False)
-            # SSLObject interprets write(b"") as an EOF for some reason, which
-            # is not what we want.
-            if not data:
-                await trio.lowlevel.checkpoint()
-                return
-            await self._retry(self._ssl_object.write, data)
+            async with self._revocation_guard():
+                await self._handshook.ensure(checkpoint=False)
+                # SSLObject interprets write(b"") as an EOF for some reason, which
+                # is not what we want.
+                if not data:
+                    await trio.lowlevel.checkpoint()
+                    return
+                await self._retry(self._ssl_object.write, data)
 
     async def unwrap(self) -> tuple[Stream, bytes | bytearray]:
         """Cleanly close down the SSL/TLS encryption layer, allowing the
@@ -772,6 +1093,12 @@ class SSLStream(Stream, Generic[T_Stream]):
           ``transport_stream.receive_some(...)``.
 
         """
+        if self._peer_revocations is not None:
+            raise ValueError(
+                "unwrap() is disabled on SSLStream objects created with a "
+                "peer_revocations policy: revocation enforcement requires "
+                "that all peer traffic stays inside the TLS stream"
+            )
         with self._outer_recv_conflict_detector, self._outer_send_conflict_detector:
             self._check_status()
             await self._handshook.ensure(checkpoint=False)
@@ -794,11 +1121,24 @@ class SSLStream(Stream, Generic[T_Stream]):
 
         """
         if self._state is _State.CLOSED:
-            await trio.lowlevel.checkpoint()
+            try:
+                if self._peer_revoked and self.transport_stream is not None:
+                    # A revocation already marked us closed and, for socket
+                    # transports, closed the fd synchronously. Make sure the
+                    # underlying transport is shut down as well (this is
+                    # idempotent for sockets).
+                    await aclose_forcefully(self.transport_stream)
+                else:
+                    await trio.lowlevel.checkpoint()
+            finally:
+                self._unregister_peer_revocation()
             return
         if self._state is _State.BROKEN or self._https_compatible:
             self._state = _State.CLOSED
-            await self.transport_stream.aclose()
+            try:
+                await self.transport_stream.aclose()
+            finally:
+                self._unregister_peer_revocation()
             return
         try:
             # https_compatible=False, so we're in spec-compliant mode and have
@@ -865,6 +1205,7 @@ class SSLStream(Stream, Generic[T_Stream]):
             await self.transport_stream.aclose()
         finally:
             self._state = _State.CLOSED
+            self._unregister_peer_revocation()
 
     async def wait_send_all_might_not_block(self) -> None:
         """See :meth:`trio.abc.SendStream.wait_send_all_might_not_block`."""
@@ -928,6 +1269,16 @@ class SSLListener(Listener[SSLStream[T_Stream]]):
 
       https_compatible (bool): Passed on to :class:`SSLStream`.
 
+      peer_revocations (TLSPeerRevocations or None): Optional revocation
+          policy. When provided, ``ssl_context`` must have
+          ``verify_mode=ssl.CERT_REQUIRED`` (so client certificates are
+          requested and verified); after each handshake the client leaf
+          certificate digest is checked against the policy, and revoking a
+          digest immediately closes all streams (and, for
+          :func:`trio.serve_ssl_over_tcp` handlers, cancels their tasks)
+          using that certificate. ``None`` (the default) preserves the
+          historical behavior.
+
     Attributes:
       transport_listener (trio.abc.Listener): The underlying listener that was
           passed to ``__init__``.
@@ -940,15 +1291,23 @@ class SSLListener(Listener[SSLStream[T_Stream]]):
         ssl_context: _stdlib_ssl.SSLContext,
         *,
         https_compatible: bool = False,
+        peer_revocations: TLSPeerRevocations | None = None,
     ) -> None:
+        _validate_peer_revocations(peer_revocations, ssl_context)
         self.transport_listener = transport_listener
         self._ssl_context = ssl_context
         self._https_compatible = https_compatible
+        self._peer_revocations = peer_revocations
 
     async def accept(self) -> SSLStream[T_Stream]:
         """Accept the next connection and wrap it in an :class:`SSLStream`.
 
         See :meth:`trio.abc.Listener.accept` for details.
+
+        The returned :class:`SSLStream` does not perform the handshake until
+        you call :meth:`SSLStream.do_handshake` (or use the stream); when a
+        revocation policy is attached, the approval check runs as part of
+        that handshake.
 
         """
         transport_stream = await self.transport_listener.accept()
@@ -957,6 +1316,7 @@ class SSLListener(Listener[SSLStream[T_Stream]]):
             self._ssl_context,
             server_side=True,
             https_compatible=self._https_compatible,
+            peer_revocations=self._peer_revocations,
         )
 
     async def aclose(self) -> None:

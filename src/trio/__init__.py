@@ -80,6 +80,7 @@ from ._ssl import (
     NeedHandshakeError as NeedHandshakeError,
     SSLListener as SSLListener,
     SSLStream as SSLStream,
+    TLSPeerRevocations as TLSPeerRevocations,
 )
 from ._subprocess import Process as Process, run_process as run_process
 from ._sync import (

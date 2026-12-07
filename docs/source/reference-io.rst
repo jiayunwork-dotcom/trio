@@ -262,6 +262,84 @@ you call them before the handshake completes:
 .. autoexception:: NeedHandshakeError
 
 
+Certificate revocation for client certificates
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A server that uses mutual TLS sets ``ssl_context.verify_mode =
+ssl.CERT_REQUIRED`` so that clients must present a certificate signed by
+a trusted CA. Sometimes you additionally need to be able to disable
+individual client certificates at runtime – for example, when a
+device or user is deauthorized. :class:`TLSPeerRevocations` provides
+a shared, synchronous revocation list for exactly this purpose.
+
+The identity used for a client certificate is its *digest*: the
+SHA-256 hash of the DER-encoded leaf certificate exactly as presented by
+the peer (the same bytes returned by
+``SSLObject.getpeercert(binary_form=True)``), i.e. a 32-byte
+:class:`bytes` object::
+
+    import hashlib
+
+    digest = hashlib.sha256(client_leaf_certificate_der).digest()
+    assert len(digest) == 32
+
+Create one policy and pass it as ``peer_revocations=`` to
+:class:`SSLListener` (the low-level integration) or
+:func:`serve_ssl_over_tcp` (the convenience server). The same policy
+instance may be shared by any number of listeners and services running
+in the same :func:`trio.run` call::
+
+    policy = trio.TLSPeerRevocations()
+
+    # Option 1: SSLListener over plain TCP listeners.
+    tcp_listeners = await trio.open_tcp_listeners(8443, host="0.0.0.0")
+    ssl_listeners = [
+        trio.SSLListener(tcp_listener, ssl_context, peer_revocations=policy)
+        for tcp_listener in tcp_listeners
+    ]
+    await trio.serve_listeners(handler, ssl_listeners)
+
+    # Option 2: the one-call TCP+SSL server.
+    await trio.serve_ssl_over_tcp(
+        handler,
+        8443,
+        ssl_context,
+        host="0.0.0.0",
+        peer_revocations=policy,
+    )
+
+Both constructors validate their arguments: if ``peer_revocations`` is
+not a :class:`TLSPeerRevocations` instance, or the context is not an
+:class:`ssl.SSLContext` with ``verify_mode == ssl.CERT_REQUIRED``,
+they raise :exc:`ValueError`. Passing ``None`` (the default) or not
+passing the argument at all keeps the historical behavior.
+
+After the TLS handshake completes (which already verifies the client
+certificate chain), the stream's digest is checked against the list as
+it exists at that instant. A digest on the list is rejected before the
+application handler is started and before any application data is
+delivered. Calling :meth:`TLSPeerRevocations.revoke` for a digest that
+already has established streams immediately cuts all of them: in-flight
+and future calls to :meth:`SSLStream.do_handshake`,
+:meth:`SSLStream.receive_some` and :meth:`SSLStream.send_all` raise
+:exc:`trio.ClosedResourceError`, even if the peer stays silent, and
+handlers started by :func:`serve_ssl_over_tcp` for that certificate are
+cancelled (including handlers parked in :func:`trio.sleep_forever`).
+Listeners and handlers for other certificates keep running.
+:meth:`TLSPeerRevocations.restore` removes a digest from the list so
+that *new* handshakes are approved again; streams that were rejected or
+revoked can never recover. ``revoke`` and ``restore`` are synchronous,
+idempotent and return ``None``; an invalid digest (anything other than
+a 32-byte :class:`bytes`) raises :exc:`ValueError`.
+
+When a policy is attached, :meth:`SSLStream.unwrap` is disabled and
+raises :exc:`ValueError`, because revocation enforcement requires all
+traffic to remain inside the TLS stream.
+
+.. autoclass:: TLSPeerRevocations
+   :members:
+
+
 Datagram TLS support
 ~~~~~~~~~~~~~~~~~~~~
 
